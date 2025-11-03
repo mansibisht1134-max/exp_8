@@ -1,0 +1,135 @@
+/*
+======================================================
+HIGH-PERFORMANCE SEARCH LAYER
+Node.js (Express) + MongoDB + Elasticsearch
+======================================================
+*/
+
+// -------------------- SETUP --------------------
+import express from "express";
+import mongoose from "mongoose";
+import { Client } from "@elastic/elasticsearch";
+import dotenv from "dotenv";
+import cors from "cors";
+import rateLimit from "express-rate-limit";
+
+dotenv.config();
+const app = express();
+app.use(express.json());
+app.use(cors());
+
+// Rate limiter to protect ES
+app.use(
+  rateLimit({
+    windowMs: 1000,
+    max: 20,
+    message: "Too many requests. Please slow down."
+  })
+);
+
+// -------------------- MONGODB --------------------
+mongoose
+  .connect(process.env.MONGO_URI || "mongodb://localhost:27017/searchdb")
+  .then(() => console.log("✅ MongoDB connected"))
+  .catch((err) => console.error("MongoDB error:", err));
+
+const productSchema = new mongoose.Schema({
+  name: String,
+  description: String,
+  category: String,
+  brand: String,
+  price: Number,
+  popularity: Number,
+  updatedAt: Date
+});
+const Product = mongoose.model("Product", productSchema);
+
+// -------------------- ELASTICSEARCH --------------------
+const esClient = new Client({ node: process.env.ES_NODE || "http://localhost:9200" });
+const INDEX = "products";
+
+// Ensure index + mapping
+async function ensureIndex() {
+  const exists = await esClient.indices.exists({ index: INDEX });
+  if (!exists) {
+    await esClient.indices.create({
+      index: INDEX,
+      body: {
+        settings: {
+          analysis: {
+            filter: {
+              autocomplete_filter: {
+                type: "edge_ngram",
+                min_gram: 2,
+                max_gram: 10
+              }
+            },
+            analyzer: {
+              autocomplete: {
+                type: "custom",
+                tokenizer: "standard",
+                filter: ["lowercase", "autocomplete_filter"]
+              }
+            }
+          }
+        },
+        mappings: {
+          properties: {
+            name: { type: "text", analyzer: "autocomplete", search_analyzer: "standard" },
+            description: { type: "text" },
+            category: { type: "keyword" },
+            brand: { type: "keyword" },
+            price: { type: "float" },
+            popularity: { type: "integer" },
+            updatedAt: { type: "date" }
+          }
+        }
+      }
+    });
+    console.log("✅ Elasticsearch index created");
+  }
+}
+ensureIndex();
+
+// -------------------- INDEXING PIPELINE --------------------
+// 1️⃣ Bulk initial sync
+app.post("/api/index/bulk", async (_, res) => {
+  try {
+    const products = await Product.find({});
+    const body = products.flatMap((doc) => [
+      { index: { _index: INDEX, _id: doc._id.toString() } },
+      doc.toObject()
+    ]);
+    await esClient.bulk({ refresh: true, body });
+    res.json({ message: `Indexed ${products.length} products` });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2️⃣ MongoDB change stream for live sync
+Product.watch().on("change", async (change) => {
+  const id = change.documentKey._id;
+  switch (change.operationType) {
+    case "insert":
+    case "update":
+      const doc = await Product.findById(id);
+      await esClient.index({
+        index: INDEX,
+        id: id.toString(),
+        document: doc.toObject()
+      });
+      break;
+    case "delete":
+      await esClient.delete({ index: INDEX, id: id.toString() });
+      break;
+  }
+});
+
+// -------------------- SEARCH APIs --------------------
+
+// 🔍 Full-text search with pagination & filters
+app.get("/api/search", async (req, res) => {
+  const { q = "", category, brand, minPrice, maxPrice, page = 1, size = 10 } = req.query;
+  const filters = [];
+  if (category) filters.push({ t
